@@ -1,11 +1,11 @@
-# Habit Tracker v6
+# Habit Tracker v7
 
-v6 adds automatic month creation.
+v7 adds automatic month creation.
 
 ## GitHub Pages
 Upload/replace all website files as usual. `Code.gs` does not need to be in GitHub; it is included here only as the Apps Script source.
 
-## Google Apps Script — required for v6
+## Google Apps Script — required for v7
 1. Open the Apps Script project already connected to the habit tracker.
 2. Replace the contents of `Code.gs` with the new `Code.gs` from this folder.
 3. Click **Deploy → Manage deployments**.
