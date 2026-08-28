@@ -1,7 +1,15 @@
-# Habit Tracker v3
+# Habit Tracker v5
 
-Replace the website files in GitHub with these files and commit.
+Visual polish release.
 
-Then refresh the website and try saving one habit.
-The tiny footer should say `Habit Tracker · v3`.
-If saving fails, send ChatGPT the full error shown at the top.
+Upload all files in this folder to the GitHub repository and allow GitHub to replace existing files.
+
+The footer should read `Habit Tracker · v5` once the new deployment is loaded.
+
+Changes:
+- browser favicon
+- proper iPhone home-screen icon
+- richer light theme
+- small app emblem in the header
+- future/untracked month days stay neutral instead of appearing red
+- service-worker cache bumped to v5

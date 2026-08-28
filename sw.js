@@ -1,5 +1,5 @@
-const CACHE = 'habit-tracker-v4';
-const ASSETS = ['./','./index.html','./manifest.webmanifest','./icon.svg'];
+const CACHE = 'habit-tracker-v5';
+const ASSETS = ['./','./index.html','./manifest.webmanifest','./icon.svg','./favicon.png','./apple-touch-icon.png','./icon-192.png','./icon-512.png'];
 
 self.addEventListener('install', event => {
   self.skipWaiting();
@@ -18,8 +18,6 @@ self.addEventListener('fetch', event => {
   if (event.request.method !== 'GET') return;
   const req = event.request;
   const url = new URL(req.url);
-
-  // Always prefer the newest app files when online.
   if (url.origin === self.location.origin) {
     event.respondWith((async () => {
       try {
