@@ -1,23 +1,28 @@
-# Habit Tracker v7
+# Habit Tracker v9
 
-v7 adds automatic month creation.
+v9 adds smart mid-month habit changes and automatic finalization of past days.
+
+## What changed
+- A habit added mid-month only exists from the day it is first detected.
+- If a habit name/goal changes mid-month, earlier dates keep the old name and the new version begins on the change date.
+- Once a day has passed, any remaining blank cells for habits that were active that day are automatically written as `0`.
+- The Aug 27–31 soft trial remains protected and is never auto-zeroed.
+- Automatic next-month creation from v6/v7 remains in place.
+
+The script creates a hidden sheet named `_HabitTrackerMeta`. Do not delete it; it stores the effective dates for habit additions/name changes.
 
 ## GitHub Pages
-Upload/replace all website files as usual. `Code.gs` does not need to be in GitHub; it is included here only as the Apps Script source.
+Upload/replace the website files as usual. The footer should read `Habit Tracker · v9`.
 
-## Google Apps Script — required for v7
-1. Open the Apps Script project already connected to the habit tracker.
-2. Replace the contents of `Code.gs` with the new `Code.gs` from this folder.
-3. Click **Deploy → Manage deployments**.
-4. Edit the existing Web App deployment (pencil icon).
+## Google Apps Script — required
+1. Open the existing Apps Script project.
+2. Replace all of `Code.gs` with the new `Code.gs` from this folder.
+3. Go to **Deploy → Manage deployments**.
+4. Edit the existing Web App deployment.
 5. Choose **New version**, then **Deploy**.
 6. Keep **Execute as: Me** and **Who has access: Anyone**.
 
-You should be able to keep the same `/exec` URL, so `index.html` normally needs no API URL change.
+The existing `/exec` URL should remain the same.
 
-## Automatic month rule
-- Before the 25th: no future sheet is created.
-- From the 25th onward: opening the app checks Joe and Alfie and creates next month if it is missing.
-- It duplicates the most recent sheet for each person, keeps habit names/formatting, generates the correct dates, and clears habit scores.
-- If the next-month sheet already exists, it does nothing.
-- It also has a rollover safety net: if the current month is missing after the calendar turns, it creates it from the most recent prior sheet.
+## Important timing detail
+The change date is the first day the v9 script *sees* the new/renamed habit. So after editing a habit name in Google Sheets, open/refresh the habit app that day. Normally that is automatic because the app is what you use to track the habits.

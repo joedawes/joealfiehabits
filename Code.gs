@@ -4,9 +4,13 @@ const HABIT_START_ROW = 4;
 const HEADER_ROW = 3;
 const SCORE_ROW = 2;
 const FIRST_DAY_COL = 2; // B
+const META_SHEET_NAME = '_HabitTrackerMeta';
+const META_VERSION = 'v9';
+const META_INITIALIZED_KEY = 'HABIT_META_V8_INITIALIZED';
+const NO_AUTO_ZERO_BEFORE = '2026-09-01'; // protects the Aug 27–31 soft trial
 
 function doGet() {
-  return json_({ok:true, message:'Habit Tracker API is running', version:'v6'});
+  return json_({ok:true, message:'Habit Tracker API is running', version:'v9'});
 }
 
 function doPost(e) {
@@ -36,18 +40,34 @@ function ss_() {
 function getAll_(requestedProfile) {
   const createdSheets = ensureMonths_().createdSheets;
   const ss = ss_();
-  const parsed = ss.getSheets().map(sh => ({sheet:sh, meta:parseSheetName_(sh.getName())})).filter(x => x.meta);
+  let parsed = trackerSheets_(ss);
   const profiles = [...new Set(parsed.map(x => x.meta.profile))].sort();
   let profile = requestedProfile && profiles.includes(requestedProfile) ? requestedProfile : (profiles.includes('Joe') ? 'Joe' : profiles[0]);
   if (!profile) throw new Error('No valid habit sheets found.');
 
-  const days = [];
+  // v8 remembers when a habit row first appeared and when its name changed.
+  syncHabitHistory_(ss, parsed);
+
+  // Finalize completed calendar days for every profile whenever the app loads.
+  // This keeps the Sheet correct even if a different profile was last selected.
+  autoZeroPastBlanks_(ss, parsed);
+
+  // Re-read after any automatic zeroes.
+  parsed = trackerSheets_(ss);
+  const history = readHabitHistory_(ss);
+  const daysByDate = {};
+
   parsed.filter(x => x.meta.profile === profile)
     .sort((a,b) => a.meta.monthKey.localeCompare(b.meta.monthKey))
-    .forEach(x => days.push(...readSheet_(x.sheet, x.meta)));
+    .forEach(x => {
+      readSheet_(x.sheet, x.meta, history).forEach(day => {
+        const nominalMatch = day.date.slice(0,7) === x.meta.monthKey;
+        if (!daysByDate[day.date] || nominalMatch) daysByDate[day.date] = day;
+      });
+    });
 
-  days.sort((a,b) => a.date.localeCompare(b.date));
-  return {ok:true, version:'v6', profile, profiles, days, createdSheets};
+  const days = Object.values(daysByDate).sort((a,b) => a.date.localeCompare(b.date));
+  return {ok:true, version:'v9', profile, profiles, days, createdSheets};
 }
 
 function setValue_(body) {
@@ -70,35 +90,50 @@ function setValue_(body) {
   return {ok:true};
 }
 
-function readSheet_(sh, meta) {
+function trackerSheets_(ss) {
+  return ss.getSheets()
+    .map(sh => ({sheet:sh, meta:parseSheetName_(sh.getName())}))
+    .filter(x => x.meta);
+}
+
+function readSheet_(sh, meta, history) {
   const lastRow = Math.max(sh.getLastRow(), HABIT_START_ROW);
   const lastCol = Math.max(sh.getLastColumn(), FIRST_DAY_COL);
   const values = sh.getRange(1,1,lastRow,lastCol).getValues();
-
-  const habitRows = [];
-  for (let r=HABIT_START_ROW; r<=Math.min(lastRow,40); r++) {
-    const name = String(values[r-1][0] || '').trim();
-    if (name) habitRows.push({row:r,name});
-  }
-  if (!habitRows.length) return [];
+  const rows = currentHabitRowsFromValues_(values, lastRow);
+  if (!rows.length) return [];
 
   const out=[];
   for (let c=FIRST_DAY_COL; c<=lastCol; c++) {
     const raw = values[HEADER_ROW-1][c-1];
     const date = dateKeyFromHeader_(raw, meta, c);
     if (!date) continue;
-    const habits = habitRows.map(h => {
+
+    const habits=[];
+    rows.forEach(h => {
+      const version = activeHabitVersion_(history, sh.getName(), h.row, date);
+      if (!version) return; // habit did not exist yet (or was not this version yet)
       const rawVal = values[h.row-1][c-1];
       const value = (rawVal === 0 || rawVal === 0.5 || rawVal === 1) ? Number(rawVal) : null;
-      return {name:h.name,row:h.row,col:c,value};
+      habits.push({name:version.name,row:h.row,col:c,value});
     });
     out.push({date,sheet:sh.getName(),habits});
   }
   return out;
 }
 
+function currentHabitRowsFromValues_(values, lastRow) {
+  const rows=[];
+  for (let r=HABIT_START_ROW; r<=Math.min(lastRow,40); r++) {
+    const name = String(values[r-1] && values[r-1][0] || '').trim();
+    if (name) rows.push({row:r,name});
+  }
+  return rows;
+}
+
 function parseSheetName_(name) {
   if (/^Copy of\s/i.test(name)) return null;
+  if (String(name).trim() === META_SHEET_NAME) return null;
   const m = String(name).trim().match(/^(.+?)\s*-?\s*(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{2}|\d{4})$/i);
   if (!m) return null;
   const profile = m[1].trim().replace(/\s*-\s*$/,'').trim();
@@ -139,6 +174,214 @@ function inferDay_(day, meta, col) {
   return `${y}-${String(m).padStart(2,'0')}-${String(day).padStart(2,'0')}`;
 }
 
+// ---------- v8 habit history ----------
+
+function metaSheet_(ss) {
+  let sh=ss.getSheetByName(META_SHEET_NAME);
+  if (!sh) {
+    sh=ss.insertSheet(META_SHEET_NAME);
+    sh.getRange(1,1,1,6).setValues([['Sheet','Row','Name','StartDate','EndDate','MetaVersion']]);
+    try { sh.hideSheet(); } catch(e) {}
+  }
+  return sh;
+}
+
+function readHabitHistory_(ss) {
+  const sh=metaSheet_(ss);
+  const last=sh.getLastRow();
+  const map={};
+  if (last < 2) return map;
+  const rows=sh.getRange(2,1,last-1,6).getValues();
+  rows.forEach(r => {
+    const sheet=String(r[0]||'');
+    const row=Number(r[1]);
+    const name=String(r[2]||'').trim();
+    const start=normalizeDateKey_(r[3]);
+    const end=normalizeDateKey_(r[4]);
+    if (!sheet || !row || !name || !start) return;
+    const key=historyKey_(sheet,row);
+    (map[key] ||= []).push({sheet,row,name,start,end:end||''});
+  });
+  Object.values(map).forEach(arr => arr.sort((a,b)=>a.start.localeCompare(b.start)));
+  return map;
+}
+
+function writeHabitHistory_(ss, map) {
+  const sh=metaSheet_(ss);
+  const rows=[];
+  Object.keys(map).sort().forEach(key => {
+    map[key].sort((a,b)=>a.start.localeCompare(b.start)).forEach(v => rows.push([v.sheet,v.row,v.name,v.start,v.end||'',META_VERSION]));
+  });
+  if (sh.getLastRow()>1) sh.getRange(2,1,sh.getLastRow()-1,6).clearContent();
+  if (rows.length) sh.getRange(2,1,rows.length,6).setValues(rows);
+}
+
+function syncHabitHistory_(ss, parsed) {
+  const props=PropertiesService.getScriptProperties();
+  const initialized=props.getProperty(META_INITIALIZED_KEY)==='1';
+  const history=readHabitHistory_(ss);
+  const today=todayKey_();
+  let changed=false;
+
+  parsed.forEach(x => {
+    const sh=x.sheet;
+    const lastRow=Math.max(sh.getLastRow(),HABIT_START_ROW);
+    const values=sh.getRange(1,1,lastRow,Math.max(sh.getLastColumn(),FIRST_DAY_COL)).getValues();
+    const habitRows=currentHabitRowsFromValues_(values,lastRow);
+
+    // If a Google Sheets row was inserted/reordered, follow uniquely named habits to their new row
+    // before deciding that anything was renamed. This keeps historical scores attached correctly.
+    if (realignHistoryRows_(history, sh.getName(), habitRows)) changed=true;
+
+    const sheetDates=[];
+    for(let c=FIRST_DAY_COL;c<=values[0].length;c++) {
+      const d=dateKeyFromHeader_(values[HEADER_ROW-1][c-1],x.meta,c);
+      if(d) sheetDates.push(d);
+    }
+    const firstDate=sheetDates.length ? sheetDates.sort()[0] : `${x.meta.monthKey}-01`;
+
+    habitRows.forEach(h => {
+      const key=historyKey_(sh.getName(),h.row);
+      const versions=history[key] || (history[key]=[]);
+      if (!versions.length) {
+        // First v8 run treats all existing rows as historical, so nothing is penalized by the upgrade.
+        // Rows first seen after v8 starts become active from the day they are first detected.
+        const start = initialized ? effectiveStartForSheet_(today, firstDate, x.meta.monthKey) : firstDate;
+        versions.push({sheet:sh.getName(),row:h.row,name:h.name,start,end:''});
+        changed=true;
+        return;
+      }
+
+      const latest=versions[versions.length-1];
+      if (latest.name !== h.name) {
+        const start=effectiveStartForSheet_(today,firstDate,x.meta.monthKey);
+        if (latest.start === start) {
+          // Multiple edits on the same day: keep only the final wording for that day.
+          latest.name=h.name;
+        } else {
+          latest.end=dayBefore_(start);
+          versions.push({sheet:sh.getName(),row:h.row,name:h.name,start,end:''});
+        }
+        changed=true;
+      }
+    });
+  });
+
+  if (changed) writeHabitHistory_(ss,history);
+  if (!initialized) props.setProperty(META_INITIALIZED_KEY,'1');
+}
+
+function realignHistoryRows_(history, sheetName, habitRows) {
+  const sheetKeys=Object.keys(history).filter(k=>k.startsWith(sheetName+'||'));
+  if (!sheetKeys.length) return false;
+
+  const entries=sheetKeys.map(key=>({key,versions:history[key]}));
+  const currentCounts={};
+  habitRows.forEach(h=>currentCounts[h.name]=(currentCounts[h.name]||0)+1);
+  const historyByName={};
+  entries.forEach(e=>{
+    const latest=e.versions[e.versions.length-1];
+    if (!latest) return;
+    (historyByName[latest.name] ||= []).push(e);
+  });
+
+  const moves=[];
+  const used=new Set();
+  habitRows.forEach(h=>{
+    const matches=historyByName[h.name]||[];
+    if (currentCounts[h.name]!==1 || matches.length!==1) return;
+    const e=matches[0];
+    const oldRow=e.versions[e.versions.length-1].row;
+    if (oldRow!==h.row) { moves.push({entry:e,newRow:h.row}); used.add(e.key); }
+  });
+  if (!moves.length) return false;
+
+  // Remove first so a shift such as 8→9, 9→10 cannot overwrite another history record.
+  moves.forEach(m=>delete history[m.entry.key]);
+  moves.forEach(m=>{
+    m.entry.versions.forEach(v=>v.row=m.newRow);
+    history[historyKey_(sheetName,m.newRow)]=m.entry.versions;
+  });
+  return true;
+}
+
+function effectiveStartForSheet_(today, firstDate, monthKey) {
+  // A future month's row is active from that month's first date, not from the day the sheet was prepared.
+  if (monthKey > today.slice(0,7)) return firstDate;
+  // If someone edits an old sheet, do not retroactively rewrite that old month.
+  if (monthKey < today.slice(0,7)) return today;
+  return today < firstDate ? firstDate : today;
+}
+
+function activeHabitVersion_(history, sheetName, row, date) {
+  const versions=history[historyKey_(sheetName,row)] || [];
+  for (let i=versions.length-1;i>=0;i--) {
+    const v=versions[i];
+    if (date >= v.start && (!v.end || date <= v.end)) return v;
+  }
+  return null;
+}
+
+function historyKey_(sheetName,row) { return sheetName+'||'+row; }
+
+function normalizeDateKey_(v) {
+  if (!v) return '';
+  if (v instanceof Date && !isNaN(v)) return Utilities.formatDate(v,Session.getScriptTimeZone(),'yyyy-MM-dd');
+  const s=String(v).trim();
+  return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : '';
+}
+
+function todayKey_() {
+  // The tracker is used in Helsinki. Pinning the calendar timezone prevents
+  // Apps Script project/deployment timezone settings from delaying rollover.
+  return Utilities.formatDate(new Date(),'Europe/Helsinki','yyyy-MM-dd');
+}
+
+function dayBefore_(iso) {
+  const d=new Date(iso+'T12:00:00');
+  d.setDate(d.getDate()-1);
+  return Utilities.formatDate(d,Session.getScriptTimeZone(),'yyyy-MM-dd');
+}
+
+function autoZeroPastBlanks_(ss, parsed) {
+  const history=readHabitHistory_(ss);
+  const today=todayKey_();
+
+  // Run for every tracker sheet, not merely the profile currently open in the UI.
+  parsed.forEach(x => {
+    const sh=x.sheet;
+    const lastRow=Math.max(sh.getLastRow(),HABIT_START_ROW);
+    const lastCol=Math.max(sh.getLastColumn(),FIRST_DAY_COL);
+    const values=sh.getRange(1,1,lastRow,lastCol).getValues();
+    const habitRows=currentHabitRowsFromValues_(values,lastRow);
+    if (!habitRows.length) return;
+
+    const pending=[];
+    for(let c=FIRST_DAY_COL;c<=lastCol;c++) {
+      const date=dateKeyFromHeader_(values[HEADER_ROW-1][c-1],x.meta,c);
+      if (!date || date >= today || date < NO_AUTO_ZERO_BEFORE) continue;
+
+      habitRows.forEach(h => {
+        const versions=history[historyKey_(sh.getName(),h.row)] || [];
+        // syncHabitHistory_ runs immediately before this function, so every current
+        // row should have history. If metadata is unexpectedly missing, treat an
+        // existing row as active rather than silently leaving old days blank.
+        if (versions.length && !activeHabitVersion_(history,sh.getName(),h.row,date)) return;
+
+        const current=values[h.row-1][c-1];
+        if (current === '' || current === null) pending.push(sh.getRange(h.row,c));
+      });
+    }
+
+    // Write only the cells that need finalizing. This avoids rewriting the whole
+    // habit grid and is safer around formatting/formulas/row changes.
+    pending.forEach(cell => cell.setValue(0));
+  });
+  SpreadsheetApp.flush();
+}
+
+// ---------- automatic next month ----------
+
 function ensureMonths_() {
   const ss=ss_();
   const now=new Date();
@@ -147,16 +390,22 @@ function ensureMonths_() {
   const todayMonth=Number(Utilities.formatDate(now,tz,'M'));
   const todayDay=Number(Utilities.formatDate(now,tz,'d'));
 
-  const parsed=ss.getSheets().map(sh=>({sheet:sh,meta:parseSheetName_(sh.getName())})).filter(x=>x.meta);
+  const parsed=trackerSheets_(ss);
   const profiles=[...new Set(parsed.map(x=>x.meta.profile))];
   const created=[];
 
   profiles.forEach(profile => {
-    // Safety net: after a month rolls over, create the current month if somehow missing.
-    const current=createMonthIfMissing_(ss,profile,todayYear,todayMonth);
-    if (current) created.push(current);
+    const currentKey=`${todayYear}-${String(todayMonth).padStart(2,'0')}`;
+    const profileSheets=trackerSheets_(ss).filter(x=>x.meta.profile===profile);
+    const hasCurrent=profileSheets.some(x=>x.meta.monthKey===currentKey);
+    const hasFuture=profileSheets.some(x=>x.meta.monthKey>currentKey);
 
-    // From the 25th onward, quietly prepare next month.
+    // Safety net only when there is no already-prepared future sheet covering the rollover.
+    if (!hasCurrent && !hasFuture) {
+      const current=createMonthIfMissing_(ss,profile,todayYear,todayMonth);
+      if (current) created.push(current);
+    }
+
     if (todayDay >= AUTO_CREATE_FROM_DAY) {
       let y=todayYear, m=todayMonth+1;
       if (m===13) {m=1;y++;}
@@ -170,7 +419,7 @@ function ensureMonths_() {
 
 function createMonthIfMissing_(ss, profile, year, month) {
   const targetKey=`${year}-${String(month).padStart(2,'0')}`;
-  const sheets=ss.getSheets().map(sh=>({sheet:sh,meta:parseSheetName_(sh.getName())})).filter(x=>x.meta && x.meta.profile===profile);
+  const sheets=trackerSheets_(ss).filter(x=>x.meta.profile===profile);
   if (sheets.some(x=>x.meta.monthKey===targetKey)) return null;
 
   const sources=sheets.filter(x=>x.meta.monthKey<targetKey).sort((a,b)=>b.meta.monthKey.localeCompare(a.meta.monthKey));
@@ -191,7 +440,6 @@ function createMonthIfMissing_(ss, profile, year, month) {
   const requiredLastCol=FIRST_DAY_COL+daysInMonth-1;
   if (copy.getMaxColumns() < requiredLastCol) copy.insertColumnsAfter(copy.getMaxColumns(), requiredLastCol-copy.getMaxColumns());
 
-  // Clear old date headers and old score entries across the duplicated month area.
   const clearWidth=copy.getMaxColumns()-FIRST_DAY_COL+1;
   copy.getRange(HEADER_ROW,FIRST_DAY_COL,1,clearWidth).clearContent();
   copy.getRange(HABIT_START_ROW,FIRST_DAY_COL,lastHabitRow-HABIT_START_ROW+1,clearWidth).clearContent();
@@ -200,7 +448,6 @@ function createMonthIfMissing_(ss, profile, year, month) {
   for (let d=1; d<=daysInMonth; d++) dates.push(new Date(year,month-1,d,12,0,0));
   copy.getRange(HEADER_ROW,FIRST_DAY_COL,1,daysInMonth).setValues([dates]).setNumberFormat('d');
 
-  // Keep the spreadsheet's own daily averages useful as habits change month to month.
   const formulas=[];
   for (let c=FIRST_DAY_COL;c<=requiredLastCol;c++) {
     const letter=columnLetter_(c);
