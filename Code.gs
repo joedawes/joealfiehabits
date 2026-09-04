@@ -200,7 +200,8 @@ function readHabitHistory_(ss) {
     const end=normalizeDateKey_(r[4]);
     if (!sheet || !row || !name || !start) return;
     const key=historyKey_(sheet,row);
-    (map[key] ||= []).push({sheet,row,name,start,end:end||''});
+    if (!map[key]) map[key] = [];
+    map[key].push({sheet:sheet,row:row,name:name,start:start,end:end||''});
   });
   Object.values(map).forEach(arr => arr.sort((a,b)=>a.start.localeCompare(b.start)));
   return map;
@@ -282,7 +283,8 @@ function realignHistoryRows_(history, sheetName, habitRows) {
   entries.forEach(e=>{
     const latest=e.versions[e.versions.length-1];
     if (!latest) return;
-    (historyByName[latest.name] ||= []).push(e);
+    if (!historyByName[latest.name]) historyByName[latest.name] = [];
+    historyByName[latest.name].push(e);
   });
 
   const moves=[];
