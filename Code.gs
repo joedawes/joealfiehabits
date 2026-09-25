@@ -5,12 +5,12 @@ const HEADER_ROW = 3;
 const SCORE_ROW = 2;
 const FIRST_DAY_COL = 2; // B
 const META_SHEET_NAME = '_HabitTrackerMeta';
-const META_VERSION = 'v9';
+const META_VERSION = 'v10';
 const META_INITIALIZED_KEY = 'HABIT_META_V8_INITIALIZED';
 const NO_AUTO_ZERO_BEFORE = '2026-09-01'; // protects the Aug 27–31 soft trial
 
 function doGet() {
-  return json_({ok:true, message:'Habit Tracker API is running', version:'v9'});
+  return json_({ok:true, message:'Habit Tracker API is running', version:'v10'});
 }
 
 function doPost(e) {
@@ -67,7 +67,7 @@ function getAll_(requestedProfile) {
     });
 
   const days = Object.values(daysByDate).sort((a,b) => a.date.localeCompare(b.date));
-  return {ok:true, version:'v9', profile, profiles, days, createdSheets};
+  return {ok:true, version:'v10', profile, profiles, days, createdSheets};
 }
 
 function setValue_(body) {
@@ -402,7 +402,6 @@ function ensureMonths_() {
     const hasCurrent=profileSheets.some(x=>x.meta.monthKey===currentKey);
     const hasFuture=profileSheets.some(x=>x.meta.monthKey>currentKey);
 
-    // Safety net only when there is no already-prepared future sheet covering the rollover.
     if (!hasCurrent && !hasFuture) {
       const current=createMonthIfMissing_(ss,profile,todayYear,todayMonth);
       if (current) created.push(current);
@@ -416,6 +415,8 @@ function ensureMonths_() {
     }
   });
 
+  // Keep the workbook useful as an archive: newest month tabs first.
+  reorderTrackerSheets_(ss);
   return {ok:true,createdSheets:created};
 }
 
@@ -440,27 +441,90 @@ function createMonthIfMissing_(ss, profile, year, month) {
 
   const daysInMonth=new Date(year,month,0).getDate();
   const requiredLastCol=FIRST_DAY_COL+daysInMonth-1;
-  if (copy.getMaxColumns() < requiredLastCol) copy.insertColumnsAfter(copy.getMaxColumns(), requiredLastCol-copy.getMaxColumns());
+  const summaryCol=requiredLastCol+2; // one spacer column after the final day
+  const labelCol=summaryCol+1;
+  if (copy.getMaxColumns() < labelCol) copy.insertColumnsAfter(copy.getMaxColumns(), labelCol-copy.getMaxColumns());
 
+  // Clear the copied month while preserving the habit names in column A.
   const clearWidth=copy.getMaxColumns()-FIRST_DAY_COL+1;
   copy.getRange(HEADER_ROW,FIRST_DAY_COL,1,clearWidth).clearContent();
   copy.getRange(HABIT_START_ROW,FIRST_DAY_COL,lastHabitRow-HABIT_START_ROW+1,clearWidth).clearContent();
+  copy.getRange(SCORE_ROW,FIRST_DAY_COL,1,clearWidth).clearContent();
+  copy.getRange(1,FIRST_DAY_COL,1,clearWidth).clearContent();
 
   const dates=[];
   for (let d=1; d<=daysInMonth; d++) dates.push(new Date(year,month-1,d,12,0,0));
   copy.getRange(HEADER_ROW,FIRST_DAY_COL,1,daysInMonth).setValues([dates]).setNumberFormat('d');
 
+  // Daily score: blank until at least one habit has a value, so future days never show #DIV/0!.
   const formulas=[];
   for (let c=FIRST_DAY_COL;c<=requiredLastCol;c++) {
     const letter=columnLetter_(c);
-    formulas.push(`=AVERAGE(${letter}${HABIT_START_ROW}:${letter}${lastHabitRow})`);
+    formulas.push(`=IF(COUNT(${letter}${HABIT_START_ROW}:${letter}${lastHabitRow})=0,"",AVERAGE(${letter}${HABIT_START_ROW}:${letter}${lastHabitRow}))`);
   }
   copy.getRange(SCORE_ROW,FIRST_DAY_COL,1,daysInMonth).setFormulas([formulas]);
-  if (clearWidth>daysInMonth) copy.getRange(SCORE_ROW,requiredLastCol+1,1,clearWidth-daysInMonth).clearContent();
 
+  // Month-end summary: one overall monthly success score plus one average per habit.
+  const firstLetter=columnLetter_(FIRST_DAY_COL);
+  const lastLetter=columnLetter_(requiredLastCol);
+  const summaryLetter=columnLetter_(summaryCol);
+  copy.getRange(HEADER_ROW,summaryCol).setValue('Month Avg');
+  copy.getRange(HEADER_ROW,labelCol).setValue('Habit');
+  copy.getRange(1,summaryCol).setFormula(`=IF(COUNT(${firstLetter}${SCORE_ROW}:${lastLetter}${SCORE_ROW})=0,"",AVERAGE(${firstLetter}${SCORE_ROW}:${lastLetter}${SCORE_ROW}))`);
+  copy.getRange(1,labelCol).setValue('Overall');
+
+  const habitSummary=[];
+  const habitLabels=[];
+  for (let r=HABIT_START_ROW;r<=lastHabitRow;r++) {
+    habitSummary.push([`=IF(COUNT(${firstLetter}${r}:${lastLetter}${r})=0,"",AVERAGE(${firstLetter}${r}:${lastLetter}${r}))`]);
+    habitLabels.push([`=A${r}`]);
+  }
+  copy.getRange(HABIT_START_ROW,summaryCol,habitSummary.length,1).setFormulas(habitSummary);
+  copy.getRange(HABIT_START_ROW,labelCol,habitLabels.length,1).setFormulas(habitLabels);
+  copy.getRange(1,summaryCol,lastHabitRow,1).setNumberFormat('0.0%');
+
+  applyTrackerConditionalFormatting_(copy,lastHabitRow,requiredLastCol,summaryCol);
   copy.setFrozenRows(Math.min(copy.getFrozenRows() || 3,3));
   SpreadsheetApp.flush();
   return newName;
+}
+
+function applyTrackerConditionalFormatting_(sh,lastHabitRow,lastDayCol,summaryCol) {
+  const rules=[];
+  const scoreRange=sh.getRange(SCORE_ROW,FIRST_DAY_COL,1,lastDayCol-FIRST_DAY_COL+1);
+  const habitRange=sh.getRange(HABIT_START_ROW,FIRST_DAY_COL,lastHabitRow-HABIT_START_ROW+1,lastDayCol-FIRST_DAY_COL+1);
+  const summaryRanges=[sh.getRange(1,summaryCol),sh.getRange(HABIT_START_ROW,summaryCol,lastHabitRow-HABIT_START_ROW+1,1)];
+
+  // Habit cells: 1 = green, 0.5 = yellow, 0 = red. Blanks stay untouched.
+  rules.push(SpreadsheetApp.newConditionalFormatRule().whenNumberEqualTo(1).setBackground('#b7d7b0').setRanges([habitRange]).build());
+  rules.push(SpreadsheetApp.newConditionalFormatRule().whenNumberEqualTo(0.5).setBackground('#f4d77b').setRanges([habitRange]).build());
+  rules.push(SpreadsheetApp.newConditionalFormatRule().whenNumberEqualTo(0).setBackground('#e7a39b').setRanges([habitRange]).build());
+
+  // Daily/monthly averages use the same four bands as the existing workbook.
+  const avgRanges=[scoreRange].concat(summaryRanges);
+  rules.push(SpreadsheetApp.newConditionalFormatRule().whenNumberBetween(0,0.4166666667).setBackground('#e7a39b').setRanges(avgRanges).build());
+  rules.push(SpreadsheetApp.newConditionalFormatRule().whenNumberBetween(0.4166666668,0.5833333333).setBackground('#f4d77b').setRanges(avgRanges).build());
+  rules.push(SpreadsheetApp.newConditionalFormatRule().whenNumberBetween(0.5833333334,0.6666666667).setBackground('#b7d7b0').setRanges(avgRanges).build());
+  rules.push(SpreadsheetApp.newConditionalFormatRule().whenNumberGreaterThan(0.6666666667).setBackground('#62b06f').setRanges(avgRanges).build());
+
+  sh.setConditionalFormatRules(rules);
+}
+
+function reorderTrackerSheets_(ss) {
+  const trackers=trackerSheets_(ss);
+  const profileOrder=[];
+  trackers.forEach(x=>{ if(!profileOrder.includes(x.meta.profile)) profileOrder.push(x.meta.profile); });
+  trackers.sort((a,b)=>{
+    const byMonth=b.meta.monthKey.localeCompare(a.meta.monthKey);
+    if(byMonth) return byMonth;
+    return profileOrder.indexOf(a.meta.profile)-profileOrder.indexOf(b.meta.profile);
+  });
+  trackers.forEach((x,i)=>{
+    ss.setActiveSheet(x.sheet);
+    ss.moveActiveSheet(i+1);
+  });
+  const meta=ss.getSheetByName(META_SHEET_NAME);
+  if(meta){ ss.setActiveSheet(meta); ss.moveActiveSheet(ss.getNumSheets()); try{meta.hideSheet();}catch(e){} }
 }
 
 function columnLetter_(n) {
